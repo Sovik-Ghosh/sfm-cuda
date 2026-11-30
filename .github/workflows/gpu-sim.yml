@@ -1,0 +1,92 @@
+name: GPU Simulator
+
+# Optional, non-required check. The ci job builds the CUDA code but has no GPU, so it leaves out
+# the tests labelled "cuda". This job runs the fast ones (unit + cuda: device helpers, ORB, SIFT,
+# matching, RANSAC and bundle adjustment, each compared with the CPU) on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). The "slow" bunny pipeline tests and the display
+# tests are not run. A simulator cannot reproduce hardware-specific behaviour or timing, so this
+# complements real-GPU testing and does not replace it.
+#
+# The job also fails on a skipped test, on a simulator or device error, and if the simulator did
+# not record launches of the ORB, SIFT, matching, RANSAC and BA kernels.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "inference/**"
+      - "cmake/**"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: gpu-sim-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-tests:
+    name: CUDA tests (simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      # The simulator runs PTX (90-virtual) and needs the shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake --preset ci -G Ninja \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            -DSFM_BUILD_VIEWER=OFF
+
+      - name: Build the CUDA tests
+        run: |
+          cmake --build --preset ci -j3 --target test_ba_cuda test_core_cuda_check \
+            test_core_device_info test_core_stream_timer test_core_device_buffer \
+            test_core_pinned_buffer test_core_arena test_data_dataset test_features_cuda \
+            test_sift_cuda test_matching_cuda
+
+      - name: Run the CUDA tests
+        run: |
+          status=0
+          vgpu run --counters ctest --test-dir build/ci -L cuda -LE "slow|display" -V \
+            --no-tests=error --timeout 1800 > ctest.log 2> ctest.err || status=$?
+          # the test output without the simulator's per-launch counter lines
+          grep -v "\[vgpu\]\[counters\]" ctest.log > tests.log || true
+          grep -E "Test +#[0-9]+: .* (Passed|Failed|Skipped|Not Run)|\*\*\*|tests passed|Total Test" tests.log || true
+          cat ctest.err
+          if [ "$status" -ne 0 ]; then tail -n 200 tests.log; echo "::error::ctest exited with $status"; exit 1; fi
+          # CudaCheck.BadLaunchConfigIsCaughtByCheckKernel launches 4096 threads per block on purpose,
+          # and the simulator reports it once; any other simulator error fails the job.
+          expected="VirtualGPU error \[launch-config\]: kernel '[^']*test_cuda_check_cu[^']*write_index[^']*': block dim 0 is 4096"
+          test "$(grep -cE "$expected" ctest.log)" -eq 1
+          if grep -nE "\[  FAILED  \]|\[  SKIPPED \]|\*\*\*(Failed|Skipped|Not Run|Timeout|Exception)|backend_fallback" tests.log ||
+             grep -vE "$expected" ctest.log | grep -nE "VirtualGPU error|no CUDA-capable device" ||
+             grep -nE "VirtualGPU error|no CUDA-capable device" ctest.err; then
+            echo "::error::a test failed or was skipped, or the run reported a device problem"; exit 1
+          fi
+          grep -qx "100% tests passed, 0 tests failed out of 51" tests.log
+          echo "kernel launch counter lines: $(grep -c "\[vgpu\]\[counters\]" ctest.log)"
+          for k in orb_kernels_cu.*fast_kernel orb_kernels_cu.*describe_kernel sift_kernels_cu.*k_detect \
+                   sift_kernels_cu.*k_describe knn_cuda_cu.*knn2_kernel knn_cuda_cu.*knn2_l2_wmma_kernel \
+                   ransac_cuda_cu.*hypotheses_kernel ba_device_cu.*obs_kernel ba_device_cu.*cholesky_solve_kernel; do
+            grep -qE "\[vgpu\]\[counters\] [^ ]*$k" ctest.log || { echo "::error::no launch of $k recorded"; exit 1; }
+          done
